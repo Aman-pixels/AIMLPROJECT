@@ -1,0 +1,2 @@
+gauge_id,observation_date,forecast_date,risk_band,exceedance_probability,current_flow_mm_day,high_flow_threshold_mm_day,onset_eligible,imputed_weather_columns,imputed_model_features,model,regime,probability_status
+03005,2019-03-07,2019-03-08,Low,0.0,0.013865792192518711,4.911646366119385,True,,,XGBoost,R1,shown
