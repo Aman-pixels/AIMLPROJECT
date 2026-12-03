@@ -1,0 +1,14 @@
+{
+  "name": "FloodScope",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.12-bookworm",
+  "postCreateCommand": "bash .devcontainer/prepare.sh",
+  "postStartCommand": "bash .devcontainer/start.sh",
+  "waitFor": "postCreateCommand",
+  "forwardPorts": [8501],
+  "portsAttributes": {
+    "8501": {
+      "label": "FloodScope",
+      "onAutoForward": "openBrowser"
+    }
+  }
+}

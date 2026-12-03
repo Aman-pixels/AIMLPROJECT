@@ -17,7 +17,10 @@ class FloodPredictor:
     @classmethod
     def active(cls, root='.'):
         root = Path(root)
-        config = json.loads((root / 'artifacts/active_model.json').read_text())
+        try:
+            config = json.loads((root / 'artifacts/active_model.json').read_text())
+        except FileNotFoundError:
+            return cls(root / 'models/flood_risk_xgboost.joblib', root / 'models/stations.csv')
         return cls(root / config['model_path'], root / config['station_path'])
 
     def predict_history(self, observations, flow_unit='mm/day'):

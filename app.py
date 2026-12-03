@@ -65,17 +65,53 @@ def chart(fig, height=350):
     st.plotly_chart(fig, width='stretch')
 
 
+def show_header():
+    st.markdown('<div class="eyebrow">RIVER FLOOD RISK · RESEARCH WORKSPACE</div>', unsafe_allow_html=True)
+    st.markdown('<div class="hero"><h1>Understand the river.<br>Look one day ahead.</h1><p>Explore catchment observations, next-day high-flow estimates, and the evidence behind each model.</p></div>', unsafe_allow_html=True)
+    st.caption('Academic demonstration. Discharge exceedance is a high-flow proxy, not an inundation forecast. Do not use for emergency or safety decisions.')
+
+
+def show_predictions(predictor, offer_example_download):
+    st.subheader('Use the trained model on daily observations')
+    st.write('Upload at least 30 consecutive daily records per gauge. The latest observation day in each history becomes the prediction cut-off.')
+    st.caption('Required columns: gauge_id, date, prcp (mm/day), streamflow_observed (mm/day). Include tmin, tmax, tavg, rel_hum and sm_lvl1–4 for the full feature set. Use catchment means. Missing optional weather values are imputed and disclosed.')
+    st.info('Use a supported gauge ID. The saved model supplies its historical threshold and physical catchment attributes. Unknown stations require verified historical data before they can be supported.')
+    model_info = predictor.bundle
+    st.write(f"Loaded model: **{model_info['name']} · {model_info['regime']}** · trained on {len(predictor.stations)} gauges")
+    example_file = ROOT / 'models/example_observations.csv'
+    if example_file.exists() and offer_example_download:
+        st.download_button('Download real example observations', example_file.read_bytes(), file_name='example_observations.csv', mime='text/csv')
+    uploaded = st.file_uploader('Daily catchment observations', type=['csv'])
+    flow_unit = st.selectbox('Discharge units in uploaded CSV', ['mm/day', 'm3/s'])
+    use_example = st.button('Predict using the real example', disabled=not example_file.exists())
+    if uploaded is not None or use_example:
+        try:
+            incoming = pd.read_csv(uploaded if uploaded is not None else example_file, dtype={'gauge_id': str})
+            predicted = predictor.predict_history(incoming, flow_unit if uploaded is not None else 'mm/day')
+            st.success(f'Generated {len(predicted)} next-day prediction(s) using the fitted model.')
+            st.dataframe(predicted, hide_index=True, width='stretch')
+            st.download_button('Download predictions', predicted.to_csv(index=False), file_name='flood_risk_predictions.csv', mime='text/csv')
+            if predicted.imputed_weather_columns.str.len().gt(0).any() or predicted.imputed_model_features.str.len().gt(0).any():
+                st.warning('Some weather inputs required training-median imputation. Inspect the reported columns before interpreting these predictions.')
+        except (ValueError, KeyError, pd.errors.ParserError) as error:
+            st.error(str(error))
+    with st.expander('Supported gauges'):
+        st.dataframe(predictor.stations.reset_index(), hide_index=True, width='stretch')
+
+
+st.sidebar.markdown('## 🌊 FloodScope')
+st.sidebar.caption('CATCHMENT INTELLIGENCE')
+run_folders = sorted(p.parent for p in (ROOT / 'artifacts').rglob('manifest.json'))
+if not run_folders:
+    st.sidebar.info('Prediction is available now. Set up a study to open the catchment explorer and evaluation pages.')
+    show_header()
+    show_predictions(FloodPredictor.active(ROOT), offer_example_download=True)
+    st.stop()
+
 with st.sidebar:
-    st.markdown('## 🌊 FloodScope')
-    st.caption('CATCHMENT INTELLIGENCE')
     page = st.radio('Workspace', ['Catchment explorer', 'Predict new observations', 'Model evaluation', 'Data & methodology'], label_visibility='collapsed')
     st.divider()
     st.markdown('**Study configuration**')
-    run_folders = sorted(p.parent for p in (ROOT / 'artifacts').rglob('manifest.json'))
-    if not run_folders:
-        st.info('Prepare the data and run an experiment to populate the dashboard.')
-        st.code('python scripts/prepare_data.py\npython -m floodrisk.experiment')
-        st.stop()
     active_path = ROOT / 'artifacts/active_model.json'
     active = json.loads(active_path.read_text()) if active_path.exists() else {}
     preferred = ROOT / active.get('run_dir', '')
@@ -96,15 +132,14 @@ with st.sidebar:
     st.caption(f"{manifest['features']} features · {manifest['task']} task · q{manifest['quantile']*100:.0f} threshold")
     st.caption('Historical research prototype\nCAMELS-IND · Peninsular India')
 
-st.markdown('<div class="eyebrow">RIVER FLOOD RISK · RESEARCH WORKSPACE</div>', unsafe_allow_html=True)
-st.markdown('<div class="hero"><h1>Understand the river.<br>Look one day ahead.</h1><p>Explore catchment observations, next-day high-flow estimates, and the evidence behind each model.</p></div>', unsafe_allow_html=True)
-st.caption('Academic demonstration. Discharge exceedance is a high-flow proxy, not an inundation forecast. Do not use for emergency or safety decisions.')
+show_header()
 
 data_path = Path(manifest['data'])
 if not data_path.is_absolute():
     data_path = ROOT / data_path
 if not data_path.exists():
-    st.error(f'Study data is missing: {data_path}')
+    st.warning(f'Study data is missing: {data_path}. You can still make predictions with the saved model.')
+    show_predictions(FloodPredictor.active(ROOT), offer_example_download=True)
     st.stop()
 raw = dataset(str(data_path), data_path.stat().st_mtime)
 model_path = run_dir / f'{regime}_{selected_model.replace(" ", "_")}.joblib'
@@ -224,35 +259,11 @@ if page == 'Catchment explorer':
             st.json(json.loads(model_card_path.read_text()))
 
 elif page == 'Predict new observations':
-    st.subheader('Use the trained model on daily observations')
-    st.write('Upload at least 30 consecutive daily records per gauge. The latest observation day in each history becomes the prediction cut-off.')
-    st.caption('Required columns: gauge_id, date, prcp (mm/day), streamflow_observed (mm/day). Include tmin, tmax, tavg, rel_hum and sm_lvl1–4 for the full feature set. Use catchment means. Missing optional weather values are imputed and disclosed.')
-    st.info('Use a supported gauge ID. The saved model supplies its historical threshold and physical catchment attributes. Unknown stations require verified historical data before they can be supported.')
-    st.write(f"Loaded model: **{selected_model} · {regime}** · trained on {manifest['n_gauges']} gauges")
     station_cols = ['gauge_id', 'basin_id'] + [c for c in ['area_km2', 'elevation_m', 'slope', 'latitude', 'longitude', 'gauge_name', 'basin_name'] if c in raw]
     station_file = run_dir / 'inference_stations.csv'
     if not station_file.exists():
         raw[station_cols].drop_duplicates('gauge_id').to_csv(station_file, index=False)
-    predictor = FloodPredictor(model_path, station_file)
-    example_file = ROOT / 'models/example_observations.csv'
-    if example_file.exists() and run_dir == preferred:
-        st.download_button('Download real example observations', example_file.read_bytes(), file_name='example_observations.csv', mime='text/csv')
-    uploaded = st.file_uploader('Daily catchment observations', type=['csv'])
-    flow_unit = st.selectbox('Discharge units in uploaded CSV', ['mm/day', 'm3/s'])
-    use_example = st.button('Predict using the real example', disabled=not example_file.exists())
-    if uploaded is not None or use_example:
-        try:
-            incoming = pd.read_csv(uploaded if uploaded is not None else example_file, dtype={'gauge_id': str})
-            predicted = predictor.predict_history(incoming, flow_unit if uploaded is not None else 'mm/day')
-            st.success(f'Generated {len(predicted)} next-day prediction(s) using the fitted model.')
-            st.dataframe(predicted, hide_index=True, width='stretch')
-            st.download_button('Download predictions', predicted.to_csv(index=False), file_name='flood_risk_predictions.csv', mime='text/csv')
-            if predicted.imputed_weather_columns.str.len().gt(0).any() or predicted.imputed_model_features.str.len().gt(0).any():
-                st.warning('Some weather inputs required training-median imputation. Inspect the reported columns before interpreting these predictions.')
-        except (ValueError, KeyError, pd.errors.ParserError) as error:
-            st.error(str(error))
-    with st.expander('Supported gauges'):
-        st.dataframe(raw[station_cols].drop_duplicates('gauge_id'), hide_index=True, width='stretch')
+    show_predictions(FloodPredictor(model_path, station_file), offer_example_download=run_dir == preferred)
 
 elif page == 'Model evaluation':
     st.subheader('Performance under honest holdouts')

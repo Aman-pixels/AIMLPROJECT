@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import urllib.request
 import zipfile
 import numpy as np
@@ -10,6 +11,13 @@ import pandas as pd
 
 URL = 'https://zenodo.org/records/14999580/files/CAMELS_IND_Catchments_Streamflow_Sufficient.zip?download=1'
 EXPECTED_MD5 = '3993c25ba7d7b86df0541de91e094f39'
+
+
+def verify_archive(path):
+    digest = hashlib.md5(path.read_bytes()).hexdigest()
+    if digest != EXPECTED_MD5:
+        raise ValueError(f'Archive checksum mismatch: {digest}')
+    return digest
 
 
 def main():
@@ -22,12 +30,15 @@ def main():
     args = p.parse_args()
     archive = Path(args.archive)
     archive.parent.mkdir(parents=True, exist_ok=True)
-    if not archive.exists():
+    if archive.exists():
+        digest = verify_archive(archive)
+    else:
         print('Downloading official CAMELS-IND v2.2 archive...', flush=True)
-        urllib.request.urlretrieve(URL, archive)
-    digest = hashlib.md5(archive.read_bytes()).hexdigest()
-    if digest != EXPECTED_MD5:
-        raise ValueError(f'Archive checksum mismatch: {digest}')
+        with TemporaryDirectory(dir=archive.parent) as temporary_directory:
+            downloaded = Path(temporary_directory) / archive.name
+            urllib.request.urlretrieve(URL, downloaded)
+            digest = verify_archive(downloaded)
+            downloaded.replace(archive)
     with zipfile.ZipFile(archive) as z:
         topo = pd.read_csv(z.open('attributes_csv/camels_ind_topo.csv'))
         names = pd.read_csv(z.open('attributes_csv/camels_ind_name.csv'))

@@ -2,29 +2,31 @@
 
 A working Python project for the revised flood-risk prediction proposal: next-day high-flow onset prediction with temporal and geographic evaluation, seven models/baselines, and a Streamlit research dashboard.
 
-The expanded **trained XGBoost model** uses 2,156,544 daily records from **144 eligible gauges across 14 basins**, rather than the original 10-gauge initial study. Once activated, the dashboard defaults to this saved model. Use **Predict new observations** for CSV inference, or run `python scripts/predict.py --input models/example_observations.csv --output predictions/example.csv` with the project environment. See [the full training and inference guide](docs/TRAINING_GUIDE.md) and the generated [full training results](docs/FULL_TRAINING_RESULTS.md).
+The bundled **trained XGBoost model** uses 2,156,544 daily records from **144 eligible gauges across 14 basins**. Use **Predict new observations** for CSV inference, or run `python scripts/predict.py --input models/example_observations.csv --output predictions/example.csv` with the project environment. See [the full training and inference guide](docs/TRAINING_GUIDE.md) and the generated [full training results](docs/FULL_TRAINING_RESULTS.md).
 
 ## Start the application
 
-From PowerShell in this folder:
+In GitHub Codespaces, create a codespace from this repository. The initial setup installs dependencies and builds the 10-gauge study. Once ready, open **FloodScope** from the **Ports** tab on port **8501**. GitHub forwards the app privately to your account.
+
+With Python 3.12 installed, run from PowerShell in this folder:
 
 ```powershell
 .\run.ps1
 ```
 
-Then open http://localhost:8501. The launcher creates the environment and trains/activates the full XGBoost model if absent. A fresh training run requires internet for the official dataset and sustained CPU time. Existing completed artifacts are reused, so subsequent launches perform prediction without retraining.
+The launcher installs the locked dependencies and opens the local app at http://127.0.0.1:8501. On a fresh checkout, select **Predict using the real example** or upload a CSV to run the bundled model. If the repository already has a completed study, FloodScope opens the full dashboard.
+
+To prepare the initial 10-gauge study and enable the catchment explorer, what-if scenarios, model evaluation and methodology pages, run `.\run.ps1 -Study`. This downloads the official dataset and runs all four evaluation regimes. Later launches reuse the study. Use `.\run.ps1 -FullStudy` to reproduce and activate the longer expanded training run.
 
 Manual setup on Windows:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe scripts\prepare_data.py
-.\.venv\Scripts\python.exe -m floodrisk.experiment
+.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-For reproducibility with the exact installed dependency versions, use `requirements-lock.txt`. Python 3.11 is used for the verified run. On Linux/macOS replace `.venv\Scripts\python.exe` with `.venv/bin/python`.
+On Linux/macOS, replace `.venv\Scripts\python.exe` with `.venv/bin/python`. To generate the initial research study manually, run `scripts/prepare_data.py` and then `-m floodrisk.experiment` with the same virtual environment before starting Streamlit.
 
 ## Included functionality
 

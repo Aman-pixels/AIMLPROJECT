@@ -1,7 +1,21 @@
 from pathlib import Path
 import json
+import shutil
 import pytest
 from streamlit.testing.v1 import AppTest
+
+
+def test_fresh_checkout_predicts_with_bundled_model(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    app_file = tmp_path / 'app.py'
+    shutil.copyfile(root / 'app.py', app_file)
+    shutil.copytree(root / 'models', tmp_path / 'models')
+    app = AppTest.from_file(app_file, default_timeout=30).run()
+    assert not app.exception
+    assert any('trained on 144 gauges' in item.value for item in app.markdown)
+    next(button for button in app.button if button.label == 'Predict using the real example').click().run()
+    assert not app.exception
+    assert any('Generated 1 next-day prediction' in item.value for item in app.success)
 
 
 @pytest.mark.skipif(not Path('artifacts/study/manifest.json').exists(), reason='Run the study first')
