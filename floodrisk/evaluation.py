@@ -15,6 +15,27 @@ def operating_threshold(y, p, recall_target=.8):
     return float(thresholds[best])
 
 
+def alarm_tradeoff(validation_y, validation_p, test_y, test_p, frozen_threshold, fixed_rule=False):
+    """Freeze candidate thresholds on policy validation and score each on held-out rows."""
+    thresholds = [('Current policy', frozen_threshold)]
+    if not fixed_rule:
+        for target in (.50, .65, .80, .90):
+            thresholds.append((f'{target:.0%} target recall', operating_threshold(validation_y, validation_p, target)))
+    rows = []
+    for name, threshold in thresholds:
+        for split, y, p in [('Policy validation', validation_y, validation_p), ('Held-out test', test_y, test_p)]:
+            actual = np.asarray(y, dtype=bool)
+            alerted = np.asarray(p) >= threshold
+            hits = int((alerted & actual).sum())
+            false_alarms = int((alerted & ~actual).sum())
+            positives = int(actual.sum())
+            rows.append(dict(policy=name, split=split, threshold=threshold, gauge_days=len(actual),
+                             high_flow_days=positives, detected_days=hits, false_alarms=false_alarms,
+                             recall=hits / positives if positives else None,
+                             false_alarms_per_100=100 * false_alarms / len(actual)))
+    return rows
+
+
 def metrics(y, p, threshold):
     y, p = np.asarray(y), np.asarray(p)
     pred = p >= threshold

@@ -12,9 +12,32 @@ from sklearn.metrics import average_precision_score, brier_score_loss
 from .data import load_csv, features, feature_columns
 from .splits import label_and_split
 from .models import candidates, calibrators, Baseline
-from .evaluation import metrics, operating_threshold, block_intervals
+from .evaluation import alarm_tradeoff, metrics, operating_threshold, block_intervals
 
 MODELS = ['Logistic Regression', 'Decision Tree', 'Random Forest', 'XGBoost']
+
+
+class StudyCoverageError(ValueError):
+    """The requested evaluation fold has insufficient usable observations."""
+
+    def __init__(self, message, partition):
+        super().__init__(message)
+        self.partition = partition
+
+
+def policy_partitions(data, regime):
+    """Split validation chronologically into tuning, calibration and policy blocks."""
+    train = data[data.partition == 'train']
+    validation = data[data.partition == 'validation']
+    test = data[data.partition == 'test']
+    dates = sorted(validation.date.unique())
+    if len(dates) < 180:
+        raise StudyCoverageError(f'{regime}: insufficient validation days (need >=180).', 'validation')
+    cut1, cut2 = pd.Timestamp(dates[len(dates)//3]), pd.Timestamp(dates[2*len(dates)//3])
+    tune = validation[validation.date < cut1]
+    calibration = validation[(validation.date >= cut1 + pd.Timedelta(days=31)) & (validation.date < cut2)]
+    policy = validation[validation.date >= cut2 + pd.Timedelta(days=31)]
+    return dict(train=train, tune=tune, calibration=calibration, policy=policy, test=test)
 
 
 def run(args):
@@ -25,7 +48,7 @@ def run(args):
     raw.groupby('gauge_id').agg(basin=('basin_id', 'first'), start=('date', 'min'), end=('date', 'max'),
                                days=('date', 'size'), observed_flow=('streamflow_observed', 'count')).to_csv(output / 'coverage.csv')
     raw.isna().mean().rename('missing_fraction').to_csv(output / 'missingness.csv')
-    results, predictions, breakdown, intervals, inventory = [], [], [], [], []
+    results, predictions, breakdown, intervals, inventory, alarm_rows = [], [], [], [], [], []
     for regime in args.regimes:
         if args.features == 'F4' and regime in ['R2', 'R3']:
             raise ValueError('Coordinates F4 are excluded from main geographic evaluations. Use F1-F3.')
@@ -35,21 +58,13 @@ def run(args):
         cols = feature_columns(data, args.features)
         if args.features in ['F3', 'F4']:
             data = data[data.flow_today.notna()].copy()
-        partitions = {p: data[data.partition == p].copy() for p in ['train', 'validation', 'test']}
-        train, validation, test = (partitions[p] for p in ['train', 'validation', 'test'])
-        # Disjoint calendar blocks for tuning, calibration fitting and operating policy.
-        dates = sorted(validation.date.unique())
-        if len(dates) < 180:
-            raise ValueError(f'{regime}: insufficient validation days (need >=180).')
-        cut1, cut2 = pd.Timestamp(dates[len(dates)//3]), pd.Timestamp(dates[2*len(dates)//3])
-        tune = validation[validation.date < cut1]
-        calibration = validation[(validation.date >= cut1 + pd.Timedelta(days=31)) & (validation.date < cut2)]
-        policy = validation[validation.date >= cut2 + pd.Timedelta(days=31)]
-        for name, part in [('train', train), ('tune', tune), ('calibration', calibration), ('policy', policy), ('test', test)]:
+        partitions = policy_partitions(data, regime)
+        for name, part in partitions.items():
             inventory.append(dict(regime=regime, partition=name, n=len(part), positives=int(part.target.sum()),
                                   gauges=part.gauge_id.nunique(), basins=','.join(sorted(part.basin_id.unique()))))
             if part.target.nunique() < 2 or part.target.sum() < 5:
-                raise ValueError(f'{regime}/{name}: fewer than 5 positive examples or only one class; revise coverage before research claims.')
+                raise StudyCoverageError(f'{regime}/{name}: fewer than 5 positive examples or only one class.', name)
+        train, tune, calibration, policy, test = partitions.values()
         reference.to_csv(output / f'{regime}_threshold_reference.csv', index=False)
         data[['gauge_id', 'basin_id', 'date', 'partition', 'event_id', 'target']].to_parquet(output / f'{regime}_split.parquet', index=False)
         for name in ['Climatology', 'Persistence', 'Rainfall rule'] + args.models:
@@ -77,6 +92,8 @@ def run(args):
             high = operating_threshold(policy.target, policy_p, .5) if name not in ['Persistence', 'Rainfall rule'] else .75
             high = max(high, threshold)
             p = model.predict(test)
+            alarm_rows.extend(dict(regime=regime, model=name, **row) for row in alarm_tradeoff(
+                policy.target, policy_p, test.target, p, threshold, fixed_rule=name in ['Persistence', 'Rainfall rule']))
             row = dict(regime=regime, model=name, threshold=threshold, calibration=getattr(model, 'calibration', 'baseline'),
                        tuning_pr_auc=selected_score, **metrics(test.target, p, threshold))
             results.append(row)
@@ -104,6 +121,7 @@ def run(args):
         pd.DataFrame(inventory).to_csv(output / 'split_inventory.csv', index=False)
     pd.concat(predictions, ignore_index=True).to_parquet(output / 'predictions.parquet', index=False)
     pd.DataFrame(breakdown).to_csv(output / 'breakdown.csv', index=False)
+    pd.DataFrame(alarm_rows).to_csv(output / 'alarm_policies.csv', index=False)
     (output / 'confidence_intervals.json').write_text(json.dumps(intervals, indent=2), encoding='utf-8')
     manifest = vars(args).copy()
     manifest.update(python=platform.python_version(), n_raw_rows=len(raw), n_gauges=raw.gauge_id.nunique(),
@@ -118,7 +136,7 @@ def run(args):
     print(f'Finished. Results: {output.resolve()}', flush=True)
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description='Run a reproducible next-day high-flow study.')
     p.add_argument('--data', default='data/processed/study.csv')
     p.add_argument('--output', default='artifacts/study')
@@ -136,10 +154,14 @@ def main():
     p.add_argument('--search-budget', type=int, default=3)
     p.add_argument('--threads', type=int, default=2)
     p.add_argument('--skip-importance', action='store_true')
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if not 0 < args.recall <= 1:
         p.error('--recall must be in (0, 1].')
-    run(args)
+    return args
+
+
+def main():
+    run(parse_args())
 
 
 if __name__ == '__main__':

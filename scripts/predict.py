@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pandas as pd
-from floodrisk.inference import FloodPredictor
+from floodrisk.inference import FloodPredictor, prediction_csv
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
     except ValueError as error:
         p.error(str(error))
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    predictions.to_csv(args.output, index=False)
+    Path(args.output).write_text(prediction_csv(predictions, args.flow_unit), encoding='utf-8')
     print(predictions.to_string(index=False))
     print(f'Saved {Path(args.output).resolve()}')
 

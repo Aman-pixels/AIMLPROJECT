@@ -4,7 +4,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
-from floodrisk.inference import FloodPredictor
+from floodrisk.inference import FloodPredictor, prediction_csv
 
 
 class FixedPredictor:
@@ -61,6 +61,26 @@ def test_bad_input_is_rejected(trained, history, kind):
         history = pd.concat([history, history.tail(1)])
     with pytest.raises(ValueError):
         trained.predict_history(history)
+
+
+def test_validation_names_the_required_date_and_unsupported_gauge(trained, history):
+    missing = history.drop(index=30)
+    with pytest.raises(ValueError, match='03005: missing 1 required observation date.*2020-07-01'):
+        trained.validate_history(missing)
+    history.loc[0, 'gauge_id'] = '99999'
+    history.loc[1, 'date'] = pd.NaT
+    with pytest.raises(ValueError) as error:
+        trained.validate_history(history)
+    assert 'Unsupported gauge IDs: 99999' in str(error.value)
+    assert 'CSV rows 3' in str(error.value)
+
+
+def test_forecast_export_includes_input_and_output_units(trained, history):
+    result = trained.predict_history(history, flow_unit='m3/s')
+    lines = prediction_csv(result, 'm3/s').splitlines()
+    assert lines[0].endswith('input_discharge_unit,output_discharge_unit')
+    assert lines[1].endswith('m3/s,mm/day')
+    assert '2020-07-11' in lines[1]
 
 
 def test_already_high_flow_is_outside_onset_scope(trained, history):

@@ -1,5 +1,6 @@
 """FloodScope: a historical next-day high-flow research dashboard."""
 from pathlib import Path
+from io import BytesIO
 import json
 import joblib
 import numpy as np
@@ -11,7 +12,7 @@ import streamlit as st
 from sklearn.calibration import calibration_curve
 from sklearn.metrics import precision_recall_curve
 from floodrisk.data import load_csv, features
-from floodrisk.inference import FloodPredictor
+from floodrisk.inference import FloodPredictor, UPLOAD_COLUMNS, prediction_csv
 from floodrisk.models import xgboost_contributions
 
 ROOT = Path(__file__).resolve().parent
@@ -79,29 +80,115 @@ def show_predictions(predictor, offer_example_download):
     model_info = predictor.bundle
     st.write(f"Loaded model: **{model_info['name']} · {model_info['regime']}** · trained on {len(predictor.stations)} gauges")
     example_file = ROOT / 'models/example_observations.csv'
+    st.download_button('Download CSV template', pd.DataFrame(columns=UPLOAD_COLUMNS).to_csv(index=False),
+                       file_name='floodscope_observations_template.csv', mime='text/csv', on_click='ignore')
     if example_file.exists() and offer_example_download:
-        st.download_button('Download real example observations', example_file.read_bytes(), file_name='example_observations.csv', mime='text/csv')
+        st.download_button('Download real example observations', example_file.read_bytes(),
+                           file_name='example_observations.csv', mime='text/csv', on_click='ignore')
     uploaded = st.file_uploader('Daily catchment observations', type=['csv'])
     flow_unit = st.selectbox('Discharge units in uploaded CSV', ['mm/day', 'm3/s'])
     use_example = st.button('Predict using the real example', disabled=not example_file.exists())
-    if uploaded is not None or use_example:
+    incoming = None
+    if uploaded is not None:
         try:
-            incoming = pd.read_csv(uploaded if uploaded is not None else example_file, dtype={'gauge_id': str})
-            predicted = predictor.predict_history(incoming, flow_unit if uploaded is not None else 'mm/day')
+            data = pd.read_csv(BytesIO(uploaded.getvalue()), dtype={'gauge_id': str})
+            checked = predictor.validate_history(data, flow_unit)
+        except ValueError as error:
+            for issue in str(error).splitlines():
+                st.error(issue)
+        else:
+            st.caption(f'Validated {len(checked):,} daily observations across {checked.gauge_id.nunique()} gauges.')
+            if st.button('Predict from validated CSV'):
+                incoming = data
+    if use_example:
+        incoming = pd.read_csv(example_file, dtype={'gauge_id': str})
+        flow_unit = 'mm/day'
+    if incoming is not None:
+        try:
+            predicted = predictor.predict_history(incoming, flow_unit)
             st.success(f'Generated {len(predicted)} next-day prediction(s) using the fitted model.')
             st.dataframe(predicted, hide_index=True, width='stretch')
-            st.download_button('Download predictions', predicted.to_csv(index=False), file_name='flood_risk_predictions.csv', mime='text/csv')
+            st.download_button('Download predictions', prediction_csv(predicted, flow_unit),
+                               file_name='flood_risk_predictions.csv', mime='text/csv', on_click='ignore')
             if predicted.imputed_weather_columns.str.len().gt(0).any() or predicted.imputed_model_features.str.len().gt(0).any():
                 st.warning('Some weather inputs required training-median imputation. Inspect the reported columns before interpreting these predictions.')
-        except (ValueError, KeyError, pd.errors.ParserError) as error:
+        except ValueError as error:
             st.error(str(error))
     with st.expander('Supported gauges'):
         st.dataframe(predictor.stations.reset_index(), hide_index=True, width='stretch')
 
 
+def forecast_sensitivity(model, columns, record, score):
+    medians = pd.Series(model.estimator[0].statistics_, index=columns)
+    groups = {'Rainfall': ('prcp', 'rain_', 'api', 'days_since'),
+              'Soil moisture': ('sm_',), 'Discharge': ('flow_',)}
+    rows = []
+    for label, prefixes in groups.items():
+        inputs = [name for name in columns if name.startswith(prefixes)]
+        if inputs:
+            altered = record.copy()
+            altered[inputs] = medians[inputs].to_numpy()
+            rows.append({'Input group': label, 'Score difference': score - float(model.predict(altered)[0])})
+    return pd.DataFrame(rows)
+
+
+def show_alarm_comparison(run_dir, regime, model, selected):
+    path = run_dir / 'alarm_policies.csv'
+    st.subheader('Detection and false alarms')
+    st.caption('A false alarm is a predicted high-flow day when the recorded outcome was normal. Rates use 100 scored gauge-days.')
+    if not path.exists():
+        st.metric('False alarms per 100 test gauge-days', f'{100 * selected.fp / selected.n:.1f}')
+        st.info('Generate the policy report to compare thresholds on this saved study.')
+        return
+    policies = results(str(path), path.stat().st_mtime)
+    choices = policies[(policies.regime == regime) & (policies.model == model)]
+    st.caption('Candidate thresholds are chosen against target recall on policy validation. The held-out test uses those thresholds unchanged.')
+    chart(px.scatter(choices, x='false_alarms_per_100', y='recall', color='split', symbol='policy',
+                     hover_data=['policy', 'threshold', 'detected_days', 'high_flow_days'],
+                     labels={'false_alarms_per_100': 'False alarms per 100 gauge-days', 'recall': 'Recall',
+                             'split': 'Data', 'policy': 'Alarm policy'}).update_yaxes(tickformat='.0%'), 350)
+    st.dataframe(choices[['policy', 'split', 'threshold', 'detected_days', 'high_flow_days', 'false_alarms_per_100', 'recall']],
+                 hide_index=True, width='stretch', column_config={
+                     'recall': st.column_config.NumberColumn('Recall', format='percent'),
+                     'false_alarms_per_100': st.column_config.NumberColumn('False alarms / 100 gauge-days', format='%.2f'),
+                 })
+    st.download_button('Download alarm comparison', choices.to_csv(index=False), file_name='floodscope_alarm_policies.csv',
+                       mime='text/csv', on_click='ignore')
+
+
+def show_basin_rotation(run_dir):
+    st.subheader('Performance across held-out basins')
+    path = run_dir / 'basin_rotation.csv'
+    if not path.exists():
+        st.info('Generate the basin rotation report to compare future years across multiple unseen model basins.')
+        return
+    rotation = pd.read_csv(path, dtype={'test_basin': str, 'validation_basin': str})
+    completed = rotation[rotation.status == 'Complete']
+    skipped = rotation[rotation.status == 'Skipped']
+    st.caption('Each test basin is held out from model fitting and threshold selection. Its historical gauge thresholds still define high flow.')
+    if not completed.empty:
+        model = st.selectbox('Rotation model', sorted(completed.model.unique(), key=lambda name: (name != 'XGBoost', name)))
+        performance = completed[completed.model == model]
+        first, second, third = st.columns(3)
+        first.metric('Test basins completed', f'{len(performance)} / {rotation.test_basin.nunique()}')
+        second.metric('PR-AUC range', f'{performance.pr_auc.min():.3f}–{performance.pr_auc.max():.3f}')
+        third.metric('Recall range', f'{performance.recall.min():.0%}–{performance.recall.max():.0%}')
+        chart(px.bar(performance, x='test_basin', y=['pr_auc', 'recall', 'precision'], barmode='group',
+                     labels={'test_basin': 'Test basin', 'value': 'Score', 'variable': 'Metric'}), 330)
+        st.dataframe(performance[['test_basin', 'validation_basin', 'n', 'positives', 'pr_auc',
+                                  'recall', 'precision', 'false_alarms_per_100']], hide_index=True, width='stretch')
+    if not skipped.empty:
+        st.warning('Some test basins lacked the coverage required by the study protocol.')
+        st.dataframe(skipped[['test_basin', 'reason']], hide_index=True, width='stretch')
+    st.download_button('Download basin rotation', rotation.to_csv(index=False), file_name='floodscope_basin_rotation.csv',
+                       mime='text/csv', on_click='ignore')
+
+
 st.sidebar.markdown('## 🌊 FloodScope')
 st.sidebar.caption('CATCHMENT INTELLIGENCE')
-run_folders = sorted(p.parent for p in (ROOT / 'artifacts').rglob('manifest.json'))
+artifacts = ROOT / 'artifacts'
+run_folders = sorted(p.parent for p in artifacts.rglob('manifest.json')
+                     if '.basin_folds' not in p.relative_to(artifacts).parts)
 if not run_folders:
     st.sidebar.info('Prediction is available now. Set up a study to open the catchment explorer and evaluation pages.')
     show_header()
@@ -156,41 +243,59 @@ if page == 'Catchment explorer':
     available = test_days[test_days.gauge_id == gauge].date.sort_values()
     selected_date = c2.selectbox('Observation date (end of day)', available.tolist(), index=len(available)-1, format_func=lambda d: pd.Timestamp(d).strftime('%d %b %Y'))
     mode = c3.selectbox('Input mode', ['Recorded observations', 'What-if scenario'])
-    record = frame[(frame.gauge_id == gauge) & (frame.date == selected_date)].copy()
+    recorded = frame[frame.date == selected_date].copy()
+    record = recorded
     threshold = float(b['reference'].set_index('gauge_id').loc[gauge, 'threshold'])
-    history = raw[(raw.gauge_id == gauge) & raw.date.between(selected_date - pd.Timedelta(days=59), selected_date)].copy()
+    gauge_history = raw[(raw.gauge_id == gauge) & (raw.date <= selected_date)]
+    history = gauge_history[gauge_history.date >= selected_date - pd.Timedelta(days=29)]
+    forecast = st.container()
+    left, right = st.columns([3, 2])
     if mode == 'What-if scenario':
-        st.warning('Scenario only. Catchment-mean daily inputs are required; point measurements are not equivalent. This changes day-t inputs and recomputes their past-only features. It does not predict a causal effect.')
-        with st.form('scenario'):
-            a, c, e = st.columns(3)
-            rain = a.number_input('Day-t rainfall (mm/day)', min_value=0., max_value=1500., value=float(record.prcp.iloc[0]))
-            flow = c.number_input('Day-t discharge (mm/day)', min_value=0., value=float(record.streamflow_observed.iloc[0]), format='%.3f')
-            moisture = e.number_input('Layer 1 soil moisture (kg/m²)', min_value=0., value=float(record.sm_lvl1.iloc[0]))
-            submitted = st.form_submit_button('Evaluate scenario', type='primary')
-        if submitted:
-            scenario = history.copy()
-            scenario.loc[scenario.date == selected_date, ['prcp', 'streamflow_observed', 'sm_lvl1']] = [rain, flow, moisture]
-            record = features(scenario).tail(1)
-        else:
-            st.info('Submit the form to evaluate changed inputs. Recorded values are shown below.')
+        with right:
+            st.subheader('What-if scenario')
+            st.caption('Edit catchment-mean readings for the observation day. The model recomputes its features using the recorded past.')
+            with st.form('scenario'):
+                rain = st.number_input('Day-t rainfall (mm/day)', min_value=0.,
+                                       value=float(record.prcp.iloc[0]) if pd.notna(record.prcp.iloc[0]) else None)
+                flow = st.number_input('Day-t discharge (mm/day)', min_value=0.,
+                                       value=float(record.streamflow_observed.iloc[0]) if pd.notna(record.streamflow_observed.iloc[0]) else None,
+                                       format='%.3f')
+                moisture = st.number_input('Layer 1 soil moisture (kg/m²)', min_value=0.,
+                                           value=float(record.sm_lvl1.iloc[0]) if pd.notna(record.sm_lvl1.iloc[0]) else None)
+                submitted = st.form_submit_button('Evaluate scenario', type='primary')
+            if submitted and all(value is not None for value in (rain, flow, moisture)):
+                scenario = gauge_history.copy()
+                scenario.loc[scenario.date == selected_date, ['prcp', 'streamflow_observed', 'sm_lvl1']] = [rain, flow, moisture]
+                record = features(scenario).tail(1)
+            elif submitted:
+                st.error('Enter rainfall, discharge and soil moisture to evaluate the scenario.')
     eligible = manifest['task'] != 'onset' or record.streamflow_observed.iloc[0] < threshold
-    if not eligible:
-        st.warning('Current flow already meets the high-flow threshold. This row is outside the onset model’s eligible population.')
     record['threshold'] = threshold
     record['flow_ratio'] = record.flow_today.astype('float64') / threshold
     p = float(b['model'].predict(record)[0])
     risk = 'Low' if p < b['threshold'] else 'Medium' if p < b['high_threshold'] else 'High'
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric('Next-day risk band', risk if eligible else 'Outside onset scope')
-    m2.metric('Exceedance probability', f'{p:.1%}' if b['probability_ok'] and eligible else 'Withheld')
-    m3.metric('Threshold · mm/day', f'{threshold:.2f}')
-    m4.metric('Day-t rainfall', f'{record.prcp.iloc[0]:.1f} mm')
-    if not b['probability_ok']:
-        st.info('The numeric probability is withheld because validation Brier score did not beat constant training prevalence. Risk bands remain exploratory model output.')
-    st.caption(f"Prediction window: {pd.Timestamp(selected_date + pd.Timedelta(days=1)).strftime('%d %b %Y')}. Bands and alarm threshold were selected on validation data, before test evaluation.")
-    left, right = st.columns([2, 1])
+    with forecast:
+        forecast_date = (selected_date + pd.Timedelta(days=1)).strftime('%d %b %Y')
+        forecast_source = 'Recorded observations' if record is recorded else 'What-if scenario'
+        st.subheader(f'Forecast for {forecast_date}')
+        st.caption(f'{forecast_source} · {selected_model}')
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric('Next-day risk band', risk if eligible else 'Outside onset scope')
+        m2.metric('Exceedance probability', f'{p:.1%}' if b['probability_ok'] and eligible else 'Withheld')
+        m3.metric('Historical threshold', f'{threshold:.2f} mm/day')
+        m4.metric('Day-t discharge', f'{record.streamflow_observed.iloc[0]:.2f} mm/day')
+        if not eligible:
+            st.warning('The onset model abstains when current discharge already meets the high-flow threshold.')
+        elif not b['probability_ok']:
+            st.info('Probability is withheld because validation Brier score did not beat constant training prevalence.')
+        if record is not recorded and eligible and b['probability_ok']:
+            recorded['threshold'] = threshold
+            recorded['flow_ratio'] = recorded.flow_today.astype('float64') / threshold
+            if manifest['task'] != 'onset' or recorded.flow_today.iloc[0] < threshold:
+                original_score = float(b['model'].predict(recorded)[0])
+                st.caption(f'Recorded-input probability: {original_score:.1%}. Scenario change: {(p - original_score) * 100:+.1f} percentage points.')
     with left:
-        st.subheader('Catchment conditions')
+        st.subheader('Recorded conditions · last 30 days')
         f = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=.10, row_heights=[.4, .6])
         f.add_trace(go.Bar(x=history.date, y=history.prcp, name='Rainfall · mm/day', marker_color='#98C8CE'), row=1, col=1)
         f.add_trace(go.Scatter(x=history.date, y=history.streamflow_observed, name='Discharge · mm/day', line=dict(color='#067A70', width=2.5)), row=2, col=1)
@@ -199,6 +304,20 @@ if page == 'Catchment explorer':
         st.caption('Recorded history remains unchanged in scenario mode. Dashed line: historical reference high-flow threshold.')
         chart(px.line(history, x='date', y=['sm_lvl1', 'sm_lvl2'], labels={'value': 'Soil moisture · kg/m²', 'variable': 'Layer'}), 220)
     with right:
+        if selected_model == 'XGBoost' and eligible:
+            st.subheader('Top forecast factors')
+            contributions, _, _ = xgboost_contributions(b, record)
+            top = contributions.loc[contributions.log_odds_contribution.abs().nlargest(6).index].sort_values('log_odds_contribution')
+            top['input'] = top.feature.str.replace('_', ' ', regex=False)
+            chart(px.bar(top, x='log_odds_contribution', y='input', orientation='h',
+                         color=top.log_odds_contribution.gt(0).map({True: 'Raises score', False: 'Lowers score'}),
+                         color_discrete_map={'Raises score': '#C17630', 'Lowers score': '#067A70'},
+                         labels={'log_odds_contribution': 'TreeSHAP contribution to raw log-odds', 'input': '', 'color': ''}), 300)
+            st.caption('These contributions explain the uncalibrated model score. The displayed probability is computed after calibration.')
+        elif eligible and hasattr(b['model'], 'estimator'):
+            st.subheader('Forecast sensitivity')
+            st.caption('Score change when an input group is replaced with its training medians.')
+            st.dataframe(forecast_sensitivity(b['model'], b['columns'], record, p), hide_index=True, width='stretch')
         st.subheader('Station overview')
         station = raw[raw.gauge_id == gauge].iloc[0]
         st.write(f"**{station.get('gauge_name', gauge)}**")
@@ -211,24 +330,8 @@ if page == 'Catchment explorer':
     importance_path = run_dir / f'{regime}_{selected_model.replace(" ", "_")}_importance.csv'
     if importance_path.exists():
         importance = pd.read_csv(importance_path).head(10).sort_values('importance')
-        a, c = st.columns([1, 1])
-        with a:
-            chart(px.bar(importance, x='importance', y='feature', orientation='h', color_discrete_sequence=['#067A70'], labels={'importance': 'Validation PR-AUC decrease'}), 340)
-        with c:
-            st.markdown('**Prediction sensitivity**')
-            st.caption('Change in score when one feature group is replaced by its median in training data. Associations only; correlated features make these approximations uncertain.')
-            medians = pd.Series(b['model'].estimator[0].statistics_, index=b['columns'])
-            groups = {'Rainfall': [x for x in b['columns'] if x.startswith(('prcp', 'rain_', 'api', 'days_since'))],
-                      'Soil moisture': [x for x in b['columns'] if x.startswith('sm_')],
-                      'Discharge': [x for x in b['columns'] if x.startswith('flow_')]}
-            sensitivity = []
-            for label, columns in groups.items():
-                if not columns:
-                    continue
-                altered = record.copy()
-                altered[columns] = medians[columns].to_numpy()
-                sensitivity.append({'Input group': label, 'Score difference': p - float(b['model'].predict(altered)[0])})
-            st.dataframe(pd.DataFrame(sensitivity), hide_index=True, width='stretch')
+        chart(px.bar(importance, x='importance', y='feature', orientation='h', color_discrete_sequence=['#067A70'],
+                     labels={'importance': 'Validation PR-AUC decrease'}), 340)
     else:
         if hasattr(b['model'], 'estimator'):
             estimator = b['model'].estimator
@@ -245,15 +348,6 @@ if page == 'Catchment explorer':
         st.json({'alarm_threshold': b['threshold'], 'high_band_start': b['high_threshold'], 'calibration': getattr(b['model'], 'calibration', 'baseline'), 'policy_metrics': b['policy_metrics']})
 
     model_card_path = ROOT / 'models/model_card.json'
-    if selected_model == 'XGBoost':
-        with st.expander('Explain this prediction with TreeSHAP'):
-            contributions, base_margin, prediction_margin = xgboost_contributions(b, record)
-            top = contributions.loc[contributions.log_odds_contribution.abs().nlargest(12).index].sort_values('log_odds_contribution')
-            chart(px.bar(top, x='log_odds_contribution', y='feature', orientation='h',
-                         color=top.log_odds_contribution.gt(0).map({True: 'Raises model score', False: 'Lowers model score'}),
-                         color_discrete_map={'Raises model score': '#C17630', 'Lowers model score': '#067A70'},
-                         labels={'log_odds_contribution': 'Contribution to uncalibrated log-odds', 'color': 'Effect'}), 400)
-            st.caption(f'Exact TreeSHAP for the fitted trees. Baseline log-odds {base_margin:.3f}; prediction log-odds {prediction_margin:.3f}. Contributions sum with the baseline to the raw model margin. Calibration then transforms the score, so these do not sum to the displayed probability. Associations, not physical causes.')
     if model_card_path.exists() and run_dir == preferred:
         with st.expander('Training record and saved model'):
             st.json(json.loads(model_card_path.read_text()))
@@ -272,7 +366,9 @@ elif page == 'Model evaluation':
     cols = st.columns(4)
     for col, key, label in zip(cols, ['pr_auc', 'recall', 'precision', 'brier'], ['PR-AUC', 'Recall', 'Precision', 'Brier score ↓']):
         col.metric(label, f'{selected[key]:.3f}')
-    tab1, tab2, tab3 = st.tabs(['Model comparison', 'Calibration & errors', 'Generalisation gaps'])
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        'Model comparison', 'Calibration & errors', 'Alarm trade-off', 'Generalisation gaps', 'Basin rotation',
+    ])
     with tab1:
         subset = scores[scores.regime == regime]
         chart(px.bar(subset, x='model', y=['pr_auc', 'recall', 'precision'], barmode='group', color_discrete_sequence=['#067A70', '#76B7BD', '#C99A59'], labels={'value': 'Score', 'model': '', 'variable': 'Metric'}), 370)
@@ -306,12 +402,21 @@ elif page == 'Model evaluation':
         with st.expander(f'Missed high-flow examples · {len(misses):,}'):
             st.dataframe(misses, hide_index=True, width='stretch')
     with tab3:
+        show_alarm_comparison(run_dir, regime, selected_model, selected)
+    with tab4:
+        paired = scores[(scores.model == selected_model) & scores.regime.isin(['R1', 'R3'])]
+        if len(paired) == 2:
+            st.subheader(f'Later years versus later years in a new basin · {selected_model}')
+            st.dataframe(paired[['regime', 'n', 'positives', 'pr_auc', 'recall', 'precision']],
+                         hide_index=True, width='stretch')
         pivot = scores.pivot(index='model', columns='regime', values='pr_auc')
         st.dataframe(pivot, width='stretch')
         if 'R0' in pivot:
             gaps = pd.DataFrame({r: pivot.R0 - pivot[r] for r in pivot if r != 'R0'})
             chart(px.bar(gaps, barmode='group', labels={'value': 'PR-AUC optimism gap · R0 − holdout', 'model': '', 'variable': 'Holdout'}))
         st.caption('Regimes score different populations. Gaps describe this study design and are not paired causal estimates of leakage.')
+    with tab5:
+        show_basin_rotation(run_dir)
 
 else:
     st.subheader('A reproducible evaluation study')

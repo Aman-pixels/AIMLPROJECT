@@ -21,6 +21,10 @@ if ($Study -and -not (Test-Path -LiteralPath 'artifacts\study\manifest.json')) {
     & $projectPython -m floodrisk.experiment
     if ($LASTEXITCODE -ne 0) { throw 'Experiment failed.' }
 }
+if ($Study) {
+    & $projectPython -m floodrisk.reports --rotate-basins
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the study evaluation reports.' }
+}
 if ($FullStudy -and -not (Test-Path -LiteralPath 'artifacts\trained_full\manifest.json')) {
     & $projectPython scripts\prepare_data.py --all-basins --per-basin 0 --output data/processed/full/study.csv
     if ($LASTEXITCODE -ne 0) { throw 'Dataset preparation failed.' }

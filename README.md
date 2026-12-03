@@ -6,7 +6,7 @@ The bundled **trained XGBoost model** uses 2,156,544 daily records from **144 el
 
 ## Start the application
 
-In GitHub Codespaces, create a codespace from this repository. The initial setup installs dependencies and builds the 10-gauge study. Once ready, open **FloodScope** from the **Ports** tab on port **8501**. GitHub forwards the app privately to your account.
+In GitHub Codespaces, create a codespace from this repository. The initial setup installs dependencies, builds the 10-gauge study and prepares its alarm and basin-rotation reports. Startup checks that the catchment explorer loads and that the bundled example produces a live forecast before opening **FloodScope** on port **8501**. GitHub forwards the app privately to your account. Later starts reuse the prepared study.
 
 With Python 3.12 installed, run from PowerShell in this folder:
 
@@ -38,6 +38,9 @@ On Linux/macOS, replace `.venv\Scripts\python.exe` with `.venv/bin/python`. To g
 - Sigmoid/isotonic calibration options, Brier check before displaying a probability, validation-derived risk bands, confusion matrices, PR curves, basin/season results, basin/year bootstrap intervals and optimism gaps.
 - Recorded catchment/date exploration, a recomputed day-t what-if scenario, rainfall/flow/moisture history, station map, validation permutation importance, local feature-group sensitivity and exact XGBoost TreeSHAP explanations.
 - Saved-model inference from new 30-day CSV histories, with gauge validation, optional m³/s conversion, explicit onset eligibility and downloadable predictions.
+- A CSV template and upload checks for unsupported gauges, missing observation dates, invalid rainfall and missing latest discharge. Forecast exports include the forecast date and both input and output discharge units.
+- Validation-selected alarm comparisons showing recall and false alarms per 100 scored gauge-days on validation and the untouched test scores.
+- A basin-rotation report that holds out each basin in turn, chooses the first validation basin with adequate coverage in a fixed order, and reports the range across basins and any skipped folds.
 - Repeated-seed, feature-set, onset/all-days, q95/q99, imbalance and rotating-basin experiments through `scripts/run_suite.py`.
 - Pipeline regression tests and a dashboard interaction smoke test.
 
@@ -68,6 +71,8 @@ F1: meteorology and seasonality. F2: F1 plus area, elevation and slope. F3: F2 p
 The suite runner supports broader experiments, but the initial run does not establish significance across seeds or test basins. Confidence intervals resample basins then years; a one-basin geographic test only supports conditional uncertainty over years. Optimism gaps compare different test populations and are descriptive. PR-AUC means average precision throughout this project.
 
 ## Run other experiments
+
+For an existing study, generate the alarm policy and basin rotation reports with `python -m floodrisk.reports --run artifacts/study --rotate-basins`. This checks the study data against its manifest, reuses saved test predictions for the alarm comparison, and fits one XGBoost experiment per eligible test basin. Completed folds and the final reports are cached under the study directory.
 
 ```powershell
 # Meteorology only

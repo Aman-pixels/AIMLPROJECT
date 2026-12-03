@@ -10,3 +10,4 @@ fi
 if [[ ! -s artifacts/study/manifest.json ]]; then
     OPENBLAS_NUM_THREADS=1 .venv/bin/python -m floodrisk.experiment
 fi
+OPENBLAS_NUM_THREADS=1 .venv/bin/python -m floodrisk.reports --rotate-basins
